@@ -492,7 +492,7 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
   function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
 
   /* ---------- storage ---------- */
-  function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+  function save(){allocCache=null;try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
   function normalize(raw){
     var o=typeof raw==="string"?JSON.parse(raw):raw;
     if(!o||typeof o!=="object"||!o.days||typeof o.days!=="object"||Array.isArray(o.days))return null;
@@ -522,25 +522,43 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
     return {days:days,payments:payments,settings:settings};
   }
   function apply(raw){
-    try{var n=normalize(raw);if(n){S=n;return true}}catch(e){}
+    try{var n=normalize(raw);if(n){S=n;allocCache=null;return true}}catch(e){}
     return false;
   }
 
   /* ---------- tariff logic ---------- */
   function lastPay(){var l="";S.payments.forEach(function(p){if(p.date>l)l=p.date});return l}
   function cutoff(){var l="";S.payments.forEach(function(p){if(!p.days&&p.date>l)l=p.date});return l}
-  function isPaid(k){if(k<=cutoff())return true;return S.payments.some(function(p){return p.days&&p.days.indexOf(k)>=0})}
-  function unpaidDays(){return Object.keys(S.days).filter(function(k){return S.days[k]>0&&!isPaid(k)}).sort()}
-  function openUnits(){var u=0;unpaidDays().forEach(function(k){u+=S.days[k]});return u}
   function tripKeys(){return Object.keys(S.days).filter(function(k){var v=S.days[k];return v===1||v===2}).sort()}
   function parkMap(){var m={},i=0,on=!!S.settings.parkingOn,pr=+S.settings.parking||0;tripKeys().forEach(function(k){i++;if(on&&i%5===0)m[k]=pr});return m}
   function parkOf(keys){var m=parkMap(),s=0;(keys||[]).forEach(function(k){if(m[k])s+=m[k]});return s}
-  function dueAmt(){return openUnits()*S.settings.rate+parkOf(unpaidDays())}
+  var allocCache=null;
+  function allocMap(){
+    if(allocCache)return allocCache;
+    var pm=parkMap(),ks=tripKeys(),cut=cutoff(),cost={},paid={};
+    ks.forEach(function(k){cost[k]=S.days[k]*S.settings.rate+(pm[k]||0);paid[k]=k<=cut?cost[k]:0});
+    S.payments.filter(function(p){return p.days&&p.days.length&&p.amount>0})
+      .slice().sort(function(a,b){return a.date<b.date?-1:a.date>b.date?1:0})
+      .forEach(function(p){
+        var rem=+p.amount;
+        p.days.slice().sort().forEach(function(k){
+          if(rem<=0||cost[k]===undefined||k<=cut)return;
+          var need=cost[k]-paid[k];if(need<=0)return;
+          var take=Math.min(rem,need);paid[k]+=take;rem-=take;
+        });
+      });
+    allocCache={cost:cost,paid:paid};return allocCache;
+  }
+  function dayLeft(k){var a=allocMap();if(a.cost[k]===undefined)return 0;return Math.max(0,a.cost[k]-a.paid[k])}
+  function isPaid(k){return dayLeft(k)<=0.005}
+  function unpaidDays(){return tripKeys().filter(function(k){return !isPaid(k)})}
+  function openUnits(){var u=0;unpaidDays().forEach(function(k){u+=S.days[k]});return u}
+  function dueAmt(){var s=0;tripKeys().forEach(function(k){s+=dayLeft(k)});return Math.round(s*100)/100}
   function daysText(ds){var g={},o=[];ds.slice().sort().forEach(function(k){var m=k.slice(0,7);if(!g[m]){g[m]=[];o.push(m)}g[m].push(+k.slice(8))});return o.map(function(m){return g[m].join(", ")+" "+MG[+m.slice(5)-1]}).join(" · ")}
 
   /* ---------- statistics ---------- */
   function monthInfo(y,m){
-    var pre=y+"-"+pad(m+1),days=0,units=0,one=0,round=0,weekend=0,paidDays=0,debtDays=0,debtUnits=0,best=null,paid=0,keys=[],debtKeys=[];
+    var pre=y+"-"+pad(m+1),days=0,units=0,one=0,round=0,weekend=0,paidDays=0,debtDays=0,debtUnits=0,best=null,paid=0,keys=[],debtKeys=[],debt=0;
     Object.keys(S.days).forEach(function(k){
       if(k.indexOf(pre)!==0)return;
       var v=S.days[k];
@@ -549,14 +567,14 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
         if(v===2)round++;else one++;
         var wd=new Date(+k.slice(0,4),+k.slice(5,7)-1,+k.slice(8)).getDay();
         if(wd===0||wd===6)weekend++;
-        if(isPaid(k))paidDays++;else{debtDays++;debtUnits+=v;debtKeys.push(k)}
+        if(isPaid(k))paidDays++;else{debtDays++;debtUnits+=v;debtKeys.push(k);debt+=dayLeft(k)}
         if(!best||v>best.v)best={k:k,v:v};
       }
     });
     S.payments.forEach(function(p){if(String(p.date).indexOf(pre)===0)paid+=p.amount});
     var earned=units*S.settings.rate+parkOf(keys);
     return {days:days,units:units,one:one,round:round,weekend:weekend,paidDays:paidDays,
-      debtUnits:debtUnits,debtDays:debtDays,debt:debtUnits*S.settings.rate+parkOf(debtKeys),earned:earned,paid:paid,
+      debtUnits:debtUnits,debtDays:debtDays,debt:Math.round(debt*100)/100,earned:earned,paid:paid,
       best:best,avg:days?earned/days:0};
   }
   function allInfo(){
@@ -603,13 +621,15 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
   /* ---------- render ---------- */
   function renderHero(){
     var u=openUnits(),st=S.settings,lp=lastPay(),mi=monthInfo(view.y,view.m),all=allInfo();
-    var has=all.days>0;
-    $("topHead").textContent=!has?"Поездок пока нет":u>0?st.name+" должен":"Всё оплачено";
-    animNum($("topSum"),dueAmt(),money);
+    var has=all.days>0,owed=all.debt>0.005;
+    $("topHead").textContent=!has?"Поездок пока нет":owed?st.name+" должен":"Всё оплачено";
+    animNum($("topSum"),all.debt,money);
     var park=parkOf(unpaidDays());
     $("topMeta").textContent=!has?"Отметьте дни в календаре"
-      :u>0
-        ? u+" "+plural(u,"поездка","поездки","поездок")+" × "+fmtMoney(st.rate)+(park>0?" + паркинг "+money(park):"")+(lp?" · с "+human(lp):"")
+      :owed
+        ? (Math.abs(u*st.rate+park-all.debt)>0.005
+            ? "Остаток долга"+(lp?" · с "+human(lp):"")
+            : u+" "+plural(u,"поездка","поездки","поездок")+" × "+fmtMoney(st.rate)+(park>0?" + паркинг "+money(park):"")+(lp?" · с "+human(lp):""))
         : "Всё оплачено"+(lp?" · последняя оплата "+human(lp):"");
     var pct=all.earned>0?Math.min(100,all.paid/all.earned*100):0;
     var badge=$("topBadge");
@@ -788,7 +808,7 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
   var sel={},manual=false,payOpen=false;
   function selKeys(){return Object.keys(sel).filter(function(k){return sel[k]}).sort()}
   function selUnits(){var u=0;for(var k in sel){if(sel[k])u+=S.days[k]}return u}
-  function selCost(){return selUnits()*S.settings.rate+parkOf(selKeys())}
+  function selCost(){var s=0;selKeys().forEach(function(k){s+=dayLeft(k)});return Math.round(s*100)/100}
   function sheetError(msg){
     var e=$("shErr");e.textContent=msg;e.classList.remove("show");void e.offsetWidth;e.classList.add("show");
     clearTimeout(sheetError._t);sheetError._t=setTimeout(function(){e.classList.remove("show")},2600);
@@ -798,12 +818,12 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
   function updatePayCalc(){
     var box=$("payCalc"),u=selUnits(),ks=selKeys(),n=ks.length,st=S.settings;
     if(!n){box.classList.remove("ready");box.innerHTML='<span>Выберите дни оплаты</span>';return}
-    var park=parkOf(ks),sum=u*st.rate;
+    var park=parkOf(ks),sum=u*st.rate,due=selCost();
     var note=u+" × "+fmtMoney(st.rate);
     if(park>0)note+=" + паркинг "+money(park);
     else if(st.parkingOn)note+=" · паркинг — за каждый 5-й день поездок";
     box.classList.add("ready");
-    box.innerHTML='<div class="c"><small>Дней</small><b>'+n+'</b></div><div class="c"><small>Поездок</small><b>'+u+'</b></div><div class="c"><small>По тарифу</small><b>'+money(sum+park)+'</b></div><div class="cn">'+note+'</div>';
+    box.innerHTML='<div class="c"><small>Дней</small><b>'+n+'</b></div><div class="c"><small>Поездок</small><b>'+u+'</b></div><div class="c"><small>К оплате</small><b>'+money(due)+'</b></div><div class="cn">'+note+'</div>';
   }
   function autoAmt(){if(!manual)$("payAmt").value=selCost()||"";updatePayCalc()}
   function drawChips(){
